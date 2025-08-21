@@ -1,17 +1,18 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"testing"
 
-	"github.com/joho/godotenv"
+	"github.com/NethermindEth/starknet.go/internal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -21,96 +22,123 @@ const (
 
 // testConfiguration is a type that is used to configure tests
 type testConfiguration struct {
-	provider *Provider
-	base     string
+	provider   *Provider
+	wsProvider *WsProvider
+	base       string
+	wsBase     string
 }
 
-var (
-	// set the environment for the test, default: mock
-	testEnv = "mock"
+// the environment for the test, default: mock
+// TODO: create an enum for the test environment
+var testEnv = ""
 
-	// testConfigurations are predefined test configurations
-	testConfigurations = map[string]testConfiguration{
-		// Requires a Mainnet Starknet JSON-RPC compliant node (e.g. pathfinder)
-		// (ref: https://github.com/eqlabs/pathfinder)
-		"mainnet": {
-			base: "https://free-rpc.nethermind.io/mainnet-juno",
-		},
-		// Requires a Testnet Starknet JSON-RPC compliant node (e.g. pathfinder)
-		// (ref: https://github.com/eqlabs/pathfinder)
-		"testnet": {
-			base: "https://free-rpc.nethermind.io/sepolia-juno",
-		},
-		// Requires a Devnet configuration running locally
-		// (ref: https://github.com/0xSpaceShard/starknet-devnet-rs)
-		"devnet": {
-			base: "http://localhost:5050/",
-		},
-		// Used with a mock as a standard configuration, see `mock_test.go``
-		"mock":        {},
-		"integration": {},
-	}
-)
-
-// TestMain is a Go function that serves as the entry point for running tests.
+// TestMain is used to trigger the tests and set up the test environment.
 //
-// It takes a pointer to the testing.M struct as its parameter and returns nothing.
-// The purpose of this function is to set up any necessary test environment
-// variables before running the tests and to clean up any resources afterwards.
-// It also parses command line flags and exits with the exit code returned by
-// the testing.M.Run() function.
+// It sets up the test environment by loading environment variables using the internal.LoadEnv() function,
+// which handles parsing command line flags and loading the appropriate .env files based on the
+// specified environment (mock, testnet, mainnet, or devnet).
+// After setting up the environment, it runs the tests and exits with the return value of the test suite.
 //
 // Parameters:
-// - m: the testing.M struct
+//   - m: The testing.M object that provides the entry point for running tests
+//
 // Returns:
 //
 //	none
 func TestMain(m *testing.M) {
-	flag.StringVar(&testEnv, "env", "mock", "set the test environment")
-	flag.Parse()
+	testEnv = internal.LoadEnv()
 
 	os.Exit(m.Run())
 }
 
-// beforeEach initializes the test environment configuration before running the script.
+// beforeEach initialises the test environment configuration before running the script.
 //
 // Parameters:
-// - t: The testing.T object for testing purposes
+//   - t: The testing.T object for testing purposes
+//   - isWs: a boolean value to check if the test is for the websocket provider
+//
 // Returns:
-// - *testConfiguration: a pointer to the testConfiguration struct
-func beforeEach(t *testing.T) *testConfiguration {
+//   - *testConfiguration: a pointer to the testConfiguration struct
+func beforeEach(t *testing.T, isWs bool) *testConfiguration {
 	t.Helper()
-	_ = godotenv.Load(fmt.Sprintf(".env.%s", testEnv), ".env")
-	testConfig, ok := testConfigurations[testEnv]
-	if !ok {
-		t.Fatal("env supports mock, testnet, mainnet, devnet, integration")
-	}
+
+	var testConfig testConfiguration
+
 	if testEnv == "mock" {
 		testConfig.provider = &Provider{
 			c: &rpcMock{},
 		}
+
 		return &testConfig
 	}
 
-	base := os.Getenv("INTEGRATION_BASE")
+	base := os.Getenv("HTTP_PROVIDER_URL")
 	if base != "" {
 		testConfig.base = base
 	}
-	c, err := NewProvider(testConfig.base)
-	if err != nil {
-		t.Fatal("connect should succeed, instead:", err)
-	}
 
-	testConfig.provider = c
+	client, err := NewProvider(testConfig.base)
+	if err != nil {
+		t.Fatalf("failed to connect to the %s provider: %v", testConfig.base, err)
+	}
+	testConfig.provider = client
 	t.Cleanup(func() {
 		testConfig.provider.c.Close()
 	})
+
+	if testEnv == "devnet" || testEnv == "mainnet" {
+		return &testConfig
+	}
+
+	if isWs {
+		wsBase := os.Getenv("WS_PROVIDER_URL")
+		if wsBase != "" {
+			testConfig.wsBase = wsBase
+		}
+
+		wsClient, err := NewWebsocketProvider(testConfig.wsBase)
+		if err != nil {
+			t.Fatalf("failed to connect to the %s websocket provider: %v", testConfig.wsBase, err)
+		}
+		testConfig.wsProvider = wsClient
+		t.Cleanup(func() {
+			testConfig.wsProvider.c.Close()
+		})
+	}
+
 	return &testConfig
 }
 
 func TestCookieManagement(t *testing.T) {
 	// Don't return anything unless cookie is set.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Handle version check request
+		if r.Method == http.MethodPost {
+			var request map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+
+				fmt.Println("Error decoding request body:", err)
+
+				return
+			}
+
+			// Check if this is a version request
+			if method, ok := request["method"].(string); ok && method == "starknet_specVersion" {
+				data := map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      request["id"],
+					"result":  "0.8.0",
+				}
+				if err := json.NewEncoder(w).Encode(data); err != nil {
+					log.Fatal(err)
+				}
+
+				return
+			}
+		}
+
+		// Handle cookie management
 		if _, err := r.Cookie("session_id"); err == http.ErrNoCookie {
 			http.SetCookie(w, &http.Cookie{
 				Name:  "session_id",
@@ -122,11 +150,13 @@ func TestCookieManagement(t *testing.T) {
 			err := mock_starknet_chainId(&rawResp)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
+
 				return
 			}
 			var result string
 			if err := json.Unmarshal(rawResp, &result); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
+
 				return
 			}
 			data := map[string]interface{}{
@@ -155,4 +185,114 @@ func TestCookieManagement(t *testing.T) {
 	resp, err = client.ChainID(context.Background())
 	require.Nil(t, err)
 	require.Equal(t, resp, "SN_SEPOLIA")
+}
+
+// TestVersionCompatibility tests that the provider correctly handles version compatibility warnings
+func TestVersionCompatibility(t *testing.T) {
+	const wrongVersion = "0.5.0"
+
+	// Set up a single server that responds differently based on query parameters
+	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+
+			return
+		}
+
+		if method, ok := request["method"].(string); ok && method == "starknet_specVersion" {
+			// Get test case from query parameter
+			testCase := r.URL.Query().Get("testCase")
+
+			switch testCase {
+			case "compatible":
+				// Return the same version as RPCVersion
+				data := map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      request["id"],
+					"result":  rpcVersion,
+				}
+				if err := json.NewEncoder(w).Encode(data); err != nil {
+					log.Fatal(err)
+				}
+			case "incompatible":
+				// Return a different version
+				data := map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      request["id"],
+					"result":  wrongVersion, // Different version
+				}
+				if err := json.NewEncoder(w).Encode(data); err != nil {
+					log.Fatal(err)
+				}
+			case "error":
+				// Return an error
+				data := map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      request["id"],
+					"error": map[string]interface{}{
+						"code":    -32601,
+						"message": "Method not found",
+					},
+				}
+				if err := json.NewEncoder(w).Encode(data); err != nil {
+					log.Fatal(err)
+				}
+			}
+		}
+	}))
+	defer testServer.Close()
+
+	// Test cases
+	testCases := []struct {
+		name            string
+		queryParam      string
+		expectedWarning string
+	}{
+		{
+			name:            "Compatible version",
+			queryParam:      "compatible",
+			expectedWarning: "",
+		},
+		{
+			name:            "Incompatible version",
+			queryParam:      "incompatible",
+			expectedWarning: fmt.Sprintf(warnVersionMismatch, rpcVersion, wrongVersion),
+		},
+		{
+			name:            "Error fetching version",
+			queryParam:      "error",
+			expectedWarning: warnVersionCheckFailed,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Capture stdout
+			old := os.Stdout
+			r, w, _ := os.Pipe()
+			os.Stdout = w
+
+			// Create provider with query parameter - this will trigger the version check
+			serverURL := testServer.URL + "?testCase=" + tc.queryParam
+			provider, err := NewProvider(serverURL)
+			require.NoError(t, err)
+			require.NotNil(t, provider)
+
+			// Read captured output
+			w.Close()
+			os.Stdout = old
+			var buf bytes.Buffer
+			_, err = io.Copy(&buf, r)
+			require.NoError(t, err, "Failed to read from pipe")
+			output := buf.String()
+
+			// Check if warning is present as expected
+			if tc.expectedWarning == "" {
+				require.Empty(t, output, "Expected no warning")
+			} else {
+				require.Contains(t, output, tc.expectedWarning, "Expected warning not found")
+			}
+		})
+	}
 }

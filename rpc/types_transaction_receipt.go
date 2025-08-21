@@ -13,7 +13,7 @@ type MsgToL1 struct {
 	FromAddress *felt.Felt `json:"from_address"`
 	// ToAddress The target L1 address the message is sent to
 	ToAddress *felt.Felt `json:"to_address"`
-	//Payload  The payload of the message
+	// Payload  The payload of the message
 	Payload []*felt.Felt `json:"payload"`
 }
 
@@ -24,8 +24,19 @@ type MsgFromL1 struct {
 	ToAddress *felt.Felt `json:"to_address"`
 	// EntryPointSelector The selector of the l1_handler in invoke in the target contract
 	Selector *felt.Felt `json:"entry_point_selector"`
-	//Payload  The payload of the message
+	// Payload  The payload of the message
 	Payload []*felt.Felt `json:"payload"`
+}
+
+// MessageStatus represents the status of a message sent from an L1 transaction to an L2 contract.
+type MessageStatus struct {
+	// The hash of the L1_HANDLER transaction in L2 that contains the message
+	Hash *felt.Felt `json:"transaction_hash"`
+	// The finality status of the L1_HANDLER transaction, including the case the txn is still in the mempool or
+	// failed validation during the block construction phase
+	FinalityStatus TxnStatus `json:"finality_status"`
+	// The failure reason, only appears if finality_status is REJECTED
+	FailureReason string `json:"failure_reason,omitempty"`
 }
 
 type OrderedMsg struct {
@@ -48,17 +59,20 @@ const (
 
 // TransactionReceipt represents the common structure of a transaction receipt.
 type TransactionReceipt struct {
-	TransactionHash    *felt.Felt         `json:"transaction_hash"`
+	Hash               *felt.Felt         `json:"transaction_hash"`
+	Type               TransactionType    `json:"type"`
 	ActualFee          FeePayment         `json:"actual_fee"`
-	ExecutionStatus    TxnExecutionStatus `json:"execution_status"`
 	FinalityStatus     TxnFinalityStatus  `json:"finality_status"`
-	Type               TransactionType    `json:"type,omitempty"`
 	MessagesSent       []MsgToL1          `json:"messages_sent"`
-	RevertReason       string             `json:"revert_reason,omitempty"`
 	Events             []Event            `json:"events"`
 	ExecutionResources ExecutionResources `json:"execution_resources"`
-	ContractAddress    *felt.Felt         `json:"contract_address,omitempty"`
-	MessageHash        NumAsHex           `json:"message_hash,omitempty"`
+	ExecutionStatus    TxnExecutionStatus `json:"execution_status"`
+	// Only present in case of a Deploy or DeployAccount transaction receipt
+	ContractAddress *felt.Felt `json:"contract_address,omitempty"`
+	// Only appears if the transaction is a L1Handler transaction
+	MessageHash NumAsHex `json:"message_hash,omitempty"`
+	// Only appears if execution_status is REVERTED
+	RevertReason string `json:"revert_reason,omitempty"`
 }
 
 type TransactionType string
@@ -86,9 +100,10 @@ const (
 //	nil if the unmarshaling is successful.
 //
 // Parameters:
-// - data: It takes a byte slice as input representing the JSON data to be unmarshaled
+//   - data: It takes a byte slice as input representing the JSON data to be unmarshaled
+//
 // Returns:
-// - error: an error if the unmarshaling fails
+//   - error: an error if the unmarshaling fails
 func (tt *TransactionType) UnmarshalJSON(data []byte) error {
 	unquoted, err := strconv.Unquote(string(data))
 	if err != nil {
@@ -107,7 +122,7 @@ func (tt *TransactionType) UnmarshalJSON(data []byte) error {
 	case "L1_HANDLER":
 		*tt = TransactionType_L1Handler
 	default:
-		return fmt.Errorf("unsupported type: %s", data)
+		return fmt.Errorf("unsupported transaction type: %s", data)
 	}
 
 	return nil
@@ -116,54 +131,19 @@ func (tt *TransactionType) UnmarshalJSON(data []byte) error {
 // MarshalJSON marshals the TransactionType to JSON.
 //
 // Returns:
-// - []byte: a byte slice
-// - error: an error if any
+//   - []byte: a byte slice
+//   - error: an error if any
 func (tt TransactionType) MarshalJSON() ([]byte, error) {
 	return []byte(strconv.Quote(string(tt))), nil
 }
 
-type ComputationResources struct {
-	// The number of Cairo steps used
-	Steps int `json:"steps"`
-	// The number of unused memory cells (each cell is roughly equivalent to a step)
-	MemoryHoles int `json:"memory_holes,omitempty"`
-	// The number of RANGE_CHECK builtin instances
-	RangeCheckApps int `json:"range_check_builtin_applications,omitempty"`
-	// The number of Pedersen builtin instances
-	PedersenApps int `json:"pedersen_builtin_applications,omitempty"`
-	// The number of Poseidon builtin instances
-	PoseidonApps int `json:"poseidon_builtin_applications,omitempty"`
-	// The number of EC_OP builtin instances
-	ECOPApps int `json:"ec_op_builtin_applications,omitempty"`
-	// The number of ECDSA builtin instances
-	ECDSAApps int `json:"ecdsa_builtin_applications,omitempty"`
-	// The number of BITWISE builtin instances
-	BitwiseApps int `json:"bitwise_builtin_applications,omitempty"`
-	// The number of KECCAK builtin instances
-	KeccakApps int `json:"keccak_builtin_applications,omitempty"`
-	// The number of accesses to the segment arena
-	SegmentArenaBuiltin int `json:"segment_arena_builtin,omitempty"`
-}
-
-func (er *ComputationResources) Validate() bool {
-	if er.Steps == 0 || er.MemoryHoles == 0 || er.RangeCheckApps == 0 || er.PedersenApps == 0 ||
-		er.PoseidonApps == 0 || er.ECOPApps == 0 || er.ECDSAApps == 0 || er.BitwiseApps == 0 ||
-		er.KeccakApps == 0 || er.SegmentArenaBuiltin == 0 {
-		return false
-	}
-	return true
-}
-
 type ExecutionResources struct {
-	ComputationResources
-	DataAvailability `json:"data_availability"`
-}
-
-type DataAvailability struct {
-	// the gas consumed by this transaction's data, 0 if it uses data gas for DA
+	// l1 gas consumed by this transaction, used for l2-->l1 messages and state updates if blobs are not used
 	L1Gas uint `json:"l1_gas"`
-	// the data gas consumed by this transaction's data, 0 if it uses gas for DA
+	// data gas consumed by this transaction, 0 if blobs are not used
 	L1DataGas uint `json:"l1_data_gas"`
+	// l2 gas consumed by this transaction, used for computation and calldata
+	L2Gas uint `json:"l2_gas"`
 }
 
 type TxnStatus string
@@ -175,9 +155,17 @@ const (
 	TxnStatus_Accepted_On_L1 TxnStatus = "ACCEPTED_ON_L1"
 )
 
-type TxnStatusResp struct {
-	ExecutionStatus TxnExecutionStatus `json:"execution_status,omitempty"`
+// Transaction status result, including finality status and execution status
+type TxnStatusResult struct {
 	FinalityStatus  TxnStatus          `json:"finality_status"`
+	ExecutionStatus TxnExecutionStatus `json:"execution_status,omitempty"`
+	FailureReason   string             `json:"failure_reason,omitempty"`
+}
+
+// The response of the starknet_subscribeTransactionStatus subscription.
+type NewTxnStatus struct {
+	TransactionHash *felt.Felt      `json:"transaction_hash"`
+	Status          TxnStatusResult `json:"status"`
 }
 
 type TransactionReceiptWithBlockInfo struct {
@@ -201,24 +189,19 @@ func (t *TransactionReceiptWithBlockInfo) MarshalJSON() ([]byte, error) {
 }
 
 func (tr *TransactionReceiptWithBlockInfo) UnmarshalJSON(data []byte) error {
-	var aux struct {
-		TransactionReceipt
-		BlockHash   string `json:"block_hash,omitempty"`
-		BlockNumber uint   `json:"block_number,omitempty"`
-	}
+	type Alias TransactionReceiptWithBlockInfo
+	var txnResp Alias
 
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := json.Unmarshal(data, &txnResp); err != nil {
 		return err
 	}
 
-	tr.TransactionReceipt = aux.TransactionReceipt
-
-	blockHash, err := new(felt.Felt).SetString(aux.BlockHash)
-	if err != nil {
-		return err
+	// If the block hash is nil (txn from pending block), set it to felt.Zero to avoid nil pointer dereference
+	if txnResp.BlockHash == nil {
+		txnResp.BlockHash = new(felt.Felt)
 	}
-	tr.BlockHash = blockHash
-	tr.BlockNumber = aux.BlockNumber
+
+	*tr = TransactionReceiptWithBlockInfo(txnResp)
 
 	return nil
 }

@@ -22,10 +22,11 @@ type spy struct {
 // The debug parameter is a variadic parameter that specifies whether debug mode is enabled.
 //
 // Parameters:
-// - client: the interface that the spy will be based on
-// - debug: a boolean flag indicating whether to print debug information
+//   - client: the interface that the spy will be based on
+//   - debug: a boolean flag indicating whether to print debug information
+//
 // Returns:
-// - spy: a new spy object
+//   - spy: a new spy object
 func NewSpy(client callCloser, debug ...bool) *spy {
 	d := false
 	if len(debug) > 0 {
@@ -39,6 +40,7 @@ func NewSpy(client callCloser, debug ...bool) *spy {
 			debug:      d,
 		}
 	}
+
 	return &spy{
 		callCloser: client,
 		s:          []byte{},
@@ -49,15 +51,54 @@ func NewSpy(client callCloser, debug ...bool) *spy {
 // CallContext calls the spy function with the given context, result, method, and arguments.
 //
 // Parameters:
-// - ctx: the context.Context to be used.
-// - result: the interface{} to store the result of the function call.
-// - method: the string representing the method to be called.
-// - args: variadic arguments to be passed to the function call.
+//   - ctx: the context.Context to be used.
+//   - result: the interface{} to store the result of the function call.
+//   - method: the string representing the method to be called.
+//   - arg: argument to be passed to the function call.
+//
 // Returns:
-// - error: an error if any occurred during the function call
-func (s *spy) CallContext(ctx context.Context, result interface{}, method string, args ...interface{}) error {
+//   - error: an error if any occurred during the function call
+func (s *spy) CallContext(ctx context.Context, result interface{}, method string, arg interface{}) error {
 	if s.mock {
-		return s.callCloser.CallContext(ctx, result, method, args...)
+		return s.callCloser.CallContext(ctx, result, method, arg)
+	}
+	raw := json.RawMessage{}
+	if s.debug {
+		fmt.Printf("... in parameters\n")
+		fmt.Printf("   arg.(%T): %+v\n", arg, arg)
+	}
+	err := s.callCloser.CallContext(ctx, &raw, method, arg)
+	if err != nil {
+		return err
+	}
+	if s.debug {
+		fmt.Printf("... output\n")
+		data, innerErr := raw.MarshalJSON()
+		if innerErr != nil {
+			return innerErr
+		}
+		fmt.Println("output:", string(data))
+	}
+
+	err = json.Unmarshal(raw, result)
+	s.s = []byte(raw)
+
+	return err
+}
+
+// CallContextWithSliceArgs calls the spy CallContext function with args as a slice.
+//
+// Parameters:
+//   - ctx: the context.Context to be used.
+//   - result: the interface{} to store the result of the function call.
+//   - method: the string representing the method to be called.
+//   - args: variadic arguments to be passed to the function call.
+//
+// Returns:
+//   - error: an error if any occurred during the function call
+func (s *spy) CallContextWithSliceArgs(ctx context.Context, result interface{}, method string, args ...interface{}) error {
+	if s.mock {
+		return s.callCloser.CallContextWithSliceArgs(ctx, result, method, args...)
 	}
 	raw := json.RawMessage{}
 	if s.debug {
@@ -66,32 +107,34 @@ func (s *spy) CallContext(ctx context.Context, result interface{}, method string
 			fmt.Printf("   arg[%d].(%T): %+v\n", k, v, v)
 		}
 	}
-	err := s.callCloser.CallContext(ctx, &raw, method, args...)
+	err := s.callCloser.CallContextWithSliceArgs(ctx, &raw, method, args...)
 	if err != nil {
 		return err
 	}
 	if s.debug {
 		fmt.Printf("... output\n")
-		data, err := raw.MarshalJSON()
-		if err != nil {
-			return err
+		data, innerErr := raw.MarshalJSON()
+		if innerErr != nil {
+			return innerErr
 		}
 		fmt.Println("output:", string(data))
 	}
 
 	err = json.Unmarshal(raw, result)
 	s.s = []byte(raw)
+
 	return err
 }
 
 // Compare compares the spy object with the given object and returns the difference between them.
 //
 // Parameters:
-// - o: the object to compare with the spy object
-// - debug: a boolean flag indicating whether to print debug information
+//   - o: the object to compare with the spy object
+//   - debug: a boolean flag indicating whether to print debug information
+//
 // Returns:
-// - string: the difference between the spy object and the given object
-// - error: an error if any occurred during the comparison
+//   - string: the difference between the spy object and the given object
+//   - error: an error if any occurred during the comparison
 func (s *spy) Compare(o interface{}, debug bool) (string, error) {
 	if s.mock {
 		if debug {
@@ -99,11 +142,12 @@ func (s *spy) Compare(o interface{}, debug bool) (string, error) {
 			fmt.Println("This is a mock")
 			fmt.Println("**************************")
 		}
+
 		return "FullMatch", nil
 	}
 	b, err := json.Marshal(o)
 	if err != nil {
-		return "", Err(InternalError, err)
+		return "", Err(InternalError, StringErrData(err.Error()))
 	}
 	diff, _ := jsondiff.Compare(s.s, b, &jsondiff.Options{})
 	if debug {
@@ -113,5 +157,6 @@ func (s *spy) Compare(o interface{}, debug bool) (string, error) {
 		fmt.Println(string(b))
 		fmt.Println("**************************")
 	}
+
 	return diff.String(), nil
 }
