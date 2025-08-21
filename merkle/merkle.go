@@ -3,33 +3,61 @@ package merkle
 import (
 	"fmt"
 	"math/big"
+	"sort"
 
 	"github.com/NethermindEth/starknet.go/curve"
 )
 
 type FixedSizeMerkleTree struct {
-	Leaves   []*big.Int
-	Branches [][]*big.Int
-	Root     *big.Int
+	Leaves     []*big.Int
+	Branches   [][]*big.Int
+	Root       *big.Int
+	sortLeaves bool
 }
 
-// NewFixedSizeMerkleTree creates a new fixed-size Merkle tree.
+// MerkleTreeOption is a function that configures a FixedSizeMerkleTree
+type MerkleTreeOption func(*FixedSizeMerkleTree)
+
+// WithSortedLeaves enables sorting of leaves before building the tree
+func WithSortedLeaves() MerkleTreeOption {
+	return func(mt *FixedSizeMerkleTree) {
+		mt.sortLeaves = true
+	}
+}
+
+// NewFixedSizeMerkleTree creates a new fixed-size Merkle tree with options.
 //
-// It takes a variable number of *big.Int leaves as input and returns a pointer to a FixedSizeMerkleTree and an error.
-// The function builds the Merkle tree using the given leaves and sets the tree's root.
+// It takes a slice of leaves and optional configuration functions to customise the tree behaviour.
 //
 // Parameters:
 //   - leaves: a slice of *big.Int representing the leaves of the tree.
+//   - opts: optional configuration functions to customise tree behaviour.
 //
 // Returns:
 //   - *FixedSizeMerkleTree: a pointer to a FixedSizeMerkleTree
-func NewFixedSizeMerkleTree(leaves ...*big.Int) *FixedSizeMerkleTree {
+func NewFixedSizeMerkleTree(leaves []*big.Int, opts ...MerkleTreeOption) *FixedSizeMerkleTree {
 	//nolint:exhaustruct
 	mt := &FixedSizeMerkleTree{
 		Leaves:   leaves,
 		Branches: [][]*big.Int{},
 	}
-	mt.Root = mt.build(leaves)
+
+	// Apply options
+	for _, opt := range opts {
+		opt(mt)
+	}
+
+	// Sort leaves if requested
+	if mt.sortLeaves {
+		sortedLeaves := make([]*big.Int, len(leaves))
+		copy(sortedLeaves, leaves)
+		sort.Slice(sortedLeaves, func(i, j int) bool {
+			return sortedLeaves[i].Cmp(sortedLeaves[j]) < 0
+		})
+		mt.Root = mt.build(sortedLeaves)
+	} else {
+		mt.Root = mt.build(leaves)
+	}
 
 	return mt
 }
